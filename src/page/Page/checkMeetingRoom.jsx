@@ -136,23 +136,27 @@ export function CheckMeetingRoom({ onDataLoaded = () => { } }) {
     });
   };
 
-  // ADD BOOKING
-  const handleAddBooking = (newBooking) => {
+  // ADD BOOKING (รับได้ทั้งรายการเดียว หรือหลายรายการจากการจองหลายวัน)
+  const handleAddBooking = (newBookings) => {
+    const list = Array.isArray(newBookings) ? newBookings : [newBookings];
+    if (list.length === 0) return;
 
     setRoomData((prev) => {
       return {
         stats: prev.stats.map((room) => {
-          if (room.room !== newBooking.room) return room;
+          const mine = list.filter(b => b.room === room.room);
+          if (mine.length === 0) return room;
 
           return {
             ...room,
-            bookings: [...room.bookings, newBooking]
+            bookings: [...room.bookings, ...mine]
           };
         })
       };
     });
 
-    const d = new Date(newBooking.startDateTime);
+    // กลับไปที่เดือนของวันแรกที่จอง (และโหลดข้อมูลใหม่จาก server)
+    const d = new Date(list[0].startDateTime);
     setCurrentDate({
       year: d.getFullYear(),
       month: d.getMonth()

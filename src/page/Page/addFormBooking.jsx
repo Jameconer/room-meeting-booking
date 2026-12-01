@@ -1,16 +1,21 @@
-import { useState, useEffect } from "react";
-import Confirm from "../../Components/Laout_component/confirmModal"
+import { useState, useEffect, useMemo } from "react";
+import dayjs from "dayjs";
 import toast from 'react-hot-toast';
 import api from "../../Router/axiosToken";
 import { BOOKING_API } from "../../config/api";
 
+// จำนวนวันสูงสุดที่จองได้ในครั้งเดียว
+const MAX_DAYS = 31;
+
 export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, formatTimeInput, showStart, setShowStart, showEnd, setShowEnd, isValidTime }) {
   const [user_id, setuser_id] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   const [form, setForm] = useState({
     roomName: roomData.room,
     room_id: roomData.room_id,
     date: roomData.date,
+    endDate: roomData.date,
     capacity: roomData.capacity,
     startTime: "",
     endTime: "",
@@ -35,34 +40,71 @@ export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, fo
     });
   };
 
+  // รายการวันที่จะจอง (ทุกวันตั้งแต่ date ถึง endDate)
+  const bookingDays = useMemo(() => {
+    const start = dayjs(form.date);
+    const end = dayjs(form.endDate);
+    if (!start.isValid() || !end.isValid() || end.isBefore(start, "day")) return [];
+
+    const days = [];
+    for (let d = start; !d.isAfter(end, "day"); d = d.add(1, "day")) {
+      days.push(d.format("YYYY-MM-DD"));
+      if (days.length > MAX_DAYS) break;
+    }
+    return days;
+  }, [form.date, form.endDate]);
+
+  // ดึงรายการจองล่าสุดของห้องนี้ ในทุกเดือนที่ช่วงวันครอบคลุม
+  // (ข้อมูลที่หน้าแม่มีอยู่เป็นของเดือนที่เปิดดูเท่านั้น และอาจเก่าแล้ว)
+  const fetchRoomBookings = async (days) => {
+    const months = [...new Set(days.map(d => d.slice(0, 7)))];
+
+    const results = await Promise.all(months.map(async (month) => {
+      const res = await fetch(BOOKING_API.getRooms, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ month })
+      });
+      if (!res.ok) throw new Error(`โหลดข้อมูลการจองไม่สำเร็จ: ${res.status}`);
+      const data = await res.json();
+      const room = (data.data || []).find(r => Number(r.room_id) === Number(form.room_id));
+      return (room?.bookings || []).map(b => ({
+        id: b.id,
+        startDateTime: b.start_at,
+        endDateTime: b.end_at
+      }));
+    }));
+
+    return results.flat();
+  };
+
   // HANDLE SUBMIT
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting) return;
 
-    const start_at = `${form.date} ${form.startTime}`;
-    const end_at = `${form.date} ${form.endTime}`;
-
-    if (new Date(start_at) >= new Date(end_at)) {
+    if (form.startTime >= form.endTime) {
       toast.error("เวลาเริ่มต้องน้อยกว่าเวลาสิ้นสุด");
       return;
     }
 
-    const earliestStart = new Date(`${form.date}T08:00`);
-    const latestEnd = new Date(`${form.date}T17:00`);
-
-    if (new Date(start_at) < earliestStart || new Date(end_at) > latestEnd) {
+    if (form.startTime < "08:00" || form.endTime > "17:00") {
       toast.error("ช่วงเวลาที่สามารถจองได้คือ 08:00 - 17:00");
       return;
     }
 
-    const isConflict = isOverlapping(
-      `${form.date}T${form.startTime}`,
-      `${form.date}T${form.endTime}`,
-      roomData.bookings || []
-    );
+    if (dayjs(form.endDate).isBefore(dayjs(form.date), "day")) {
+      toast.error("วันที่สิ้นสุดต้องไม่ก่อนวันที่เริ่ม");
+      return;
+    }
 
-    if (isConflict) {
-      toast.error("ช่วงเวลานี้ถูกจองแล้ว");
+    if (bookingDays.length === 0) {
+      toast.error("ไม่มีวันที่ต้องจองในช่วงที่เลือก");
+      return;
+    }
+
+    if (bookingDays.length > MAX_DAYS) {
+      toast.error(`จองได้สูงสุดครั้งละ ${MAX_DAYS} วัน`);
       return;
     }
 
@@ -71,54 +113,98 @@ export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, fo
       return;
     }
 
-    const payload = {
-      room_id: Number(form.room_id),
-      start_at,
-      end_at,
-      meeting_title: form.title,
-      meeting_description: form.description,
-      job: form.job,
-      attendee_count: Number(form.attendee) || 0,
-      created_by: user_id
-    };
+    setSubmitting(true);
 
     try {
-      const res = await fetch(
-        BOOKING_API.create,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        }
+      // เช็คชนกับการจองที่มีอยู่ ทุกวันในช่วง ก่อนบันทึกจริง
+      let existing;
+      try {
+        existing = await fetchRoomBookings(bookingDays);
+      } catch (err) {
+        console.error(err);
+        existing = roomData.bookings || [];
+      }
+
+      const conflictDays = bookingDays.filter(day =>
+        isOverlapping(`${day}T${form.startTime}`, `${day}T${form.endTime}`, existing)
       );
 
-      if (!res.ok) {
-        const text = await res.text();
-        console.error("Server response error:", text);
-        toast.error(`บันทึกไม่สำเร็จ: ${res.status}`);
+      if (conflictDays.length > 0) {
+        const list = conflictDays.map(d => dayjs(d).format("DD/MM/YYYY")).join(", ");
+        toast.error(`ช่วงเวลานี้ถูกจองแล้วในวันที่: ${list}`, { duration: 6000 });
         return;
       }
 
-      const result = await res.json();
+      // บันทึกทีละวัน
+      const saved = [];
+      const failed = [];
 
-      toast.success("บันทึกรายการจองสำเร็จ");
+      for (const day of bookingDays) {
+        const payload = {
+          room_id: Number(form.room_id),
+          start_at: `${day} ${form.startTime}`,
+          end_at: `${day} ${form.endTime}`,
+          meeting_title: form.title,
+          meeting_description: form.description,
+          job: form.job,
+          attendee_count: Number(form.attendee) || 0,
+          created_by: user_id
+        };
 
-      onSave({
-        room: form.roomName,
-        room_id: Number(form.room_id),
-        startDateTime: `${form.date}T${form.startTime}`,
-        endDateTime: `${form.date}T${form.endTime}`,
-        title: form.title,
-        description: form.description,
-        job: form.job,
-        attendee: Number(form.attendee) || 0,
-        id: result?.id
-      });
+        try {
+          const res = await fetch(BOOKING_API.create, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
 
-      onClose();
-    } catch (err) {
-      console.error("fetch error:", err);
-      toast.error("บันทึกไม่สำเร็จ");
+          if (!res.ok) {
+            console.error("Server response error:", day, await res.text());
+            failed.push(day);
+            continue;
+          }
+
+          const result = await res.json().catch(() => null);
+
+          saved.push({
+            room: form.roomName,
+            room_id: Number(form.room_id),
+            startDateTime: `${day}T${form.startTime}`,
+            endDateTime: `${day}T${form.endTime}`,
+            meeting_title: form.title,
+            meeting_description: form.description,
+            job: form.job,
+            attendee_count: Number(form.attendee) || 0,
+            create_by: user_id,
+            id: result?.id
+          });
+        } catch (err) {
+          console.error("fetch error:", day, err);
+          failed.push(day);
+        }
+      }
+
+      if (saved.length > 0) {
+        onSave(saved);
+      }
+
+      if (failed.length === 0) {
+        toast.success(
+          saved.length > 1
+            ? `บันทึกรายการจองสำเร็จ ${saved.length} วัน`
+            : "บันทึกรายการจองสำเร็จ"
+        );
+        onClose();
+      } else {
+        const list = failed.map(d => dayjs(d).format("DD/MM/YYYY")).join(", ");
+        toast.error(
+          `บันทึกสำเร็จ ${saved.length} วัน, ไม่สำเร็จ ${failed.length} วัน: ${list}`,
+          { duration: 8000 }
+        );
+        if (saved.length > 0) onClose();
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -185,14 +271,44 @@ export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, fo
             />
           </div>
 
-          {/* วันที่ */}
+          {/* วันที่ (เริ่ม - สิ้นสุด) */}
           <div>
-            <label className="block text-sm text-gray-600 mb-1">วันที่</label>
-            <input
-              value={form.date}
-              readOnly
-              className="w-full bg-gray-50 border border-gray-200 p-2.5 rounded-lg text-gray-500"
-            />
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm text-gray-600 mb-1">วันที่เริ่ม</label>
+                <input
+                  value={dayjs(form.date).format("DD/MM/YYYY")}
+                  readOnly
+                  className="w-full bg-gray-50 border border-gray-200 p-2.5 rounded-lg text-gray-500"
+                />
+              </div>
+              <div>
+                <label className="block text-sm text-gray-600 mb-1">ถึงวันที่</label>
+                {/* แสดงวันที่เป็น DD/MM/YYYY เสมอ (ช่อง date ของเบราว์เซอร์แสดงตาม locale เครื่อง
+                    เช่น MM/DD/YYYY จึงซ่อนไว้ด้านบนแบบโปร่งใส ใช้แค่เปิดปฏิทิน) */}
+                <div className="relative">
+                  <div className="w-full border border-gray-200 p-2.5 rounded-lg flex items-center justify-between">
+                    <span>{dayjs(form.endDate).format("DD/MM/YYYY")}</span>
+                    <span className="text-gray-400">📅</span>
+                  </div>
+                  <input
+                    type="date"
+                    value={form.endDate}
+                    min={form.date}
+                    max={dayjs(form.date).add(2, "month").format("YYYY-MM-DD")}
+                    onChange={(e) => setForm(prev => ({ ...prev, endDate: e.target.value || prev.date }))}
+                    onClick={(e) => e.currentTarget.showPicker?.()}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {bookingDays.length > MAX_DAYS && (
+              <div className="mt-2 text-right text-sm text-red-500">
+                จองได้สูงสุดครั้งละ {MAX_DAYS} วัน
+              </div>
+            )}
           </div>
 
           {/* TIME SHORTCUT BUTTONS */}
@@ -235,8 +351,21 @@ export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, fo
 
             {/* เวลารวม */}
             <div className="text-sm text-gray-500 mt-1">
-              เวลารวม: <span className="font-medium">{totalHours} ชั่วโมง</span>
+              เวลารวม: <span className="font-medium">
+                {totalHours} ชั่วโมง{bookingDays.length > 1 ? " / วัน" : ""}
+              </span>
             </div>
+
+            {/* สรุปการจองหลายวัน ให้เห็นชัดว่าใช้เวลาเดียวกันทุกวัน */}
+            {bookingDays.length > 1 && bookingDays.length <= MAX_DAYS && (
+              <div className="w-full text-sm text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                จองทุกวัน {dayjs(form.date).format("DD/MM/YYYY")} – {dayjs(form.endDate).format("DD/MM/YYYY")}
+                {form.startTime && form.endTime && (
+                  <> เวลา <span className="font-medium">{form.startTime} – {form.endTime}</span></>
+                )}
+                {" "}({bookingDays.length} วัน)
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -406,10 +535,17 @@ export function AddBooking({ roomData, onClose, onSave, isOverlapping, times, fo
 
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg bg-emerald-600 text-white 
-             hover:bg-emerald-700 transition shadow-sm"
+              disabled={submitting}
+              className="px-4 py-2 rounded-lg bg-emerald-600 text-white
+             hover:bg-emerald-700 transition shadow-sm disabled:opacity-60 disabled:cursor-wait"
             >
-              {form.isEditing ? "บันทึกการแก้ไข" : "บันทึก"}
+              {submitting
+                ? "กำลังบันทึก..."
+                : form.isEditing
+                  ? "บันทึกการแก้ไข"
+                  : bookingDays.length > 1
+                    ? `บันทึก (${bookingDays.length} วัน)`
+                    : "บันทึก"}
             </button>
           </div>
 
